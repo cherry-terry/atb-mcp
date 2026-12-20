@@ -39,7 +39,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 
 /** Значення змінної середовища; порожнє або непідставлене "${user_config...}" вважаємо відсутнім. */
 const cfg = (k) => {
@@ -471,7 +471,22 @@ const ok = (data) => ({ content: [{ type: "text", text: JSON.stringify(data, nul
 const fail = (e) => ({ isError: true, content: [{ type: "text", text: `Помилка: ${e?.message || e}` }] });
 
 // ---------- MCP ----------
-const server = new McpServer({ name: "atb-market", version: VERSION });
+// Нагадування про формат відповіді: Claude бачить його в кожному чаті разом з інструментами,
+// навіть якщо сам не відкрив навичку atb-prices (наприклад, у голосовому режимі).
+const ATB_INSTRUCTIONS =
+  "Перед першим викликом будь-якого інструмента atb_* відкрий навичку atb-prices " +
+  "і відповідай строго в її форматі: етап 1 уточнення, етап 2 таблиця на підтвердження, " +
+  "етап 3 «У кошику» з підсумковою таблицею. Це стосується і повідомлень, надиктованих голосом.";
+const FORMAT_HINT = " Результат показуй у форматі навички atb-prices (таблиця з емодзі).";
+const CART_DISPLAY =
+  "Покажи як етап 3 навички atb-prices: таблиця «У кошику» + підсумок, а під нею посилання cart_url " +
+  "як «🛒 Перейти до кошика й оформлення», щоб користувач одразу обрав доставку й оплатив.";
+
+// Інструменти, які лише читають дані (нічого не змінюють ні на сайті, ні на диску).
+// Claude Desktop групує їх як read-only, і користувач може дозволити їх «завжди» одним кліком.
+const READ_ONLY = { readOnlyHint: true, openWorldHint: true };
+
+const server = new McpServer({ name: "atb-market", version: VERSION }, { instructions: ATB_INSTRUCTIONS });
 
 server.tool(
   "atb_search_products",
@@ -481,6 +496,7 @@ server.tool(
     query: z.string().min(2).describe("Що шукати, напр. 'молоко 2.5%' або 'гречка'"),
     limit: z.number().int().min(1).max(60).default(20).describe("Скільки товарів повернути"),
   },
+  READ_ONLY,
   async ({ query, limit }) => {
     try {
       const url = BASE_URL + SEARCH_PATH.replace("{q}", encodeURIComponent(query));
@@ -498,6 +514,7 @@ server.tool(
     url: z.string().describe("Посилання на категорію, напр. https://www.atbmarket.com/catalog/..."),
     limit: z.number().int().min(1).max(100).default(40),
   },
+  READ_ONLY,
   async ({ url, limit }) => {
     try {
       return ok(await scrapeListing(assertAtbUrl(url), limit));
@@ -511,6 +528,7 @@ server.tool(
   "atb_get_product",
   "Деталі одного товару АТБ: назва, ціна, стара ціна, наявність, характеристики.",
   { url: z.string().describe("Посилання на сторінку товару atbmarket.com") },
+  READ_ONLY,
   async ({ url }) => {
     try {
       return ok(await scrapeProduct(assertAtbUrl(url)));
@@ -528,6 +546,7 @@ server.tool(
     url: z.string().default(BASE_URL).describe("Сторінка atbmarket.com"),
     max_chars: z.number().int().min(500).max(40000).default(12000),
   },
+  READ_ONLY,
   async ({ url, max_chars }) => {
     try {
       return ok(await readPage(assertAtbUrl(url), max_chars));
@@ -683,6 +702,11 @@ async function readCartPage(page, { reload = false } = {}) {
     await page.waitForLoadState("networkidle", { timeout: 15000 }).catch(() => {});
   }
   const cart = await page.evaluate(extractCartInPage);
+  // На сторінці кошика data-price у .cart-item__total-price містить ціну за одиницю, а не суму рядка.
+  // Тому суму рядка рахуємо самі: ціна × кількість (для вагових — ціна за кг × кг).
+  for (const it of cart.items) {
+    if (it.price_uah != null && it.quantity != null) it.total_uah = money(it.price_uah * it.quantity);
+  }
   cart.logged_in = await checkLoggedIn(page);
   const api = await cartApi(page).catch(() => null);
   if (api) {
@@ -882,7 +906,7 @@ server.tool(
   "Додає в кошик АТБ одразу список товарів одним викликом (швидше, ніж по одному). Для кожного товару: " +
     "url і quantity (штуки або кг для вагових). Повертає результат по кожному товару й перевіряє все на сторінці кошика; " +
     "для товарів, яких немає в наявності, повертає substitutes — запропонуй їх користувачу. " +
-    "Змінює кошик користувача: викликай лише на його пряме прохання. Замовлення НЕ оформлює.",
+    "Змінює кошик користувача: викликай лише на його пряме прохання. Замовлення НЕ оформлює." + FORMAT_HINT,
   {
     items: z.array(cartItemSchema).min(1).max(40).describe("Список товарів"),
     mode: z
@@ -900,7 +924,7 @@ server.tool(
   },
   async ({ items, mode, budget_uah }) => {
     try {
-      return ok(await addItems(items, mode, { budget_uah }));
+      return ok({ display: CART_DISPLAY, cart_url: CART_URL(), ...(await addItems(items, mode, { budget_uah })) });
     } catch (e) {
       return fail(e);
     }
@@ -945,11 +969,12 @@ server.tool(
 server.tool(
   "atb_get_cart",
   "Показує кошик АТБ зі сторінки /shop/cart: товари (назва, кількість, ціна, сума, посилання), " +
-    "вартість товарів, вартість доставки, чи виконано вхід.",
+    "вартість товарів, вартість доставки, чи виконано вхід." + FORMAT_HINT,
   {},
+  READ_ONLY,
   async () => {
     try {
-      return ok(await readCart());
+      return ok({ display: CART_DISPLAY, cart_url: CART_URL(), ...(await readCart()) });
     } catch (e) {
       return fail(e);
     }
@@ -968,6 +993,7 @@ server.tool(
     page: z.number().int().min(1).max(30).default(1).describe("Сторінка списку «Економії»"),
     limit: z.number().int().min(1).max(60).default(36),
   },
+  READ_ONLY,
   async ({ source, url, page, limit }) => {
     try {
       if (url) return ok({ source: "url", ...(await scrapeListing(assertAtbUrl(url), limit)) });
@@ -1168,6 +1194,7 @@ server.tool(
   "Показує, який спосіб отримання й магазин АТБ обрано в браузері цього сервера (від нього залежать ціни й наявність, " +
     "які бачить Claude). У браузері користувача вибір може бути іншим: сайт зберігає його в сесії, а не в акаунті.",
   {},
+  READ_ONLY,
   async () => {
     try {
       return ok(await getStore());
@@ -1185,6 +1212,7 @@ server.tool(
     city: z.string().min(2).describe("Місто, напр. 'Львів'"),
     street: z.string().optional().describe("Вулиця або частина адреси, напр. 'Шевченка'"),
   },
+  READ_ONLY,
   async ({ city, street }) => {
     try {
       return ok(await setStore({ city, store: street, dryRun: true }));
@@ -1618,6 +1646,7 @@ server.tool(
     max_price_uah: z.number().positive().optional().describe("Не дорожче за цю ціну"),
     limit: z.number().int().min(1).max(20).default(5),
   },
+  READ_ONLY,
   async ({ url, query, prefer, max_price_uah, limit }) => {
     try {
       if (!url && !query) return fail("Вкажіть url товару або query.");
@@ -1644,13 +1673,14 @@ server.tool(
 server.tool(
   "atb_check_budget",
   "Рахує вартість списку товарів АТБ за актуальними цінами й перевіряє ліміт бюджету. Якщо сума більша — пропонує " +
-    "дешевші заміни (suggestions) для найдорожчих позицій. Список — items або збережений list_name. Нічого не змінює.",
+    "дешевші заміни (suggestions) для найдорожчих позицій. Список — items або збережений list_name. Нічого не змінює." + FORMAT_HINT,
   {
     budget_uah: z.number().positive().describe("Ліміт у гривнях"),
     items: z.array(listItemSchema).max(40).optional().describe("Товари: url і quantity"),
     list_name: z.string().optional().describe("Або назва збереженого списку"),
     include_cart: z.boolean().default(false).describe("Додати до суми те, що вже лежить у кошику"),
   },
+  READ_ONLY,
   async ({ budget_uah, items, list_name, include_cart }) => {
     try {
       const list = list_name ? getList(list_name).items : items;
@@ -1695,6 +1725,7 @@ server.tool(
     name: z.string().optional(),
     check_prices: z.boolean().default(false),
   },
+  READ_ONLY,
   async (args) => {
     try {
       return ok(await showLists(args));
@@ -1708,7 +1739,7 @@ server.tool(
   "atb_add_list_to_cart",
   "Додає збережений список у кошик АТБ («купи як минулого тижня»). Для відсутніх товарів повертає substitutes — " +
     "запропонуй їх користувачу. budget_uah — ліміт: якщо сума з кошиком більша, нічого не додається, повертається план замін. " +
-    "Змінює кошик: лише на пряме прохання користувача. Замовлення НЕ оформлює.",
+    "Змінює кошик: лише на пряме прохання користувача. Замовлення НЕ оформлює." + FORMAT_HINT,
   {
     name: z.string().describe("Назва збереженого списку"),
     mode: z.enum(["add", "set"]).default("add").describe("add — додати до наявного; set — встановити кількості зі списку"),
@@ -1718,7 +1749,7 @@ server.tool(
     try {
       const l = getList(name);
       if (!l.items.length) return fail(`Список «${l.name}» порожній.`);
-      return ok({ list: l.name, ...(await addItems(l.items.map(({ url, quantity }) => ({ url, quantity })), mode, { budget_uah })) });
+      return ok({ display: CART_DISPLAY, cart_url: CART_URL(), list: l.name, ...(await addItems(l.items.map(({ url, quantity }) => ({ url, quantity })), mode, { budget_uah })) });
     } catch (e) {
       return fail(e);
     }
@@ -1746,7 +1777,7 @@ server.tool(
   "atb_promo_picks",
   "Що вигідно купити цього тижня: проходить кілька сторінок акції «Економія» і підбирає товари. " +
     "wishes — побажання (напр. ['кава', 'сир твердий', 'молоко 2.5%']), list_name — що зі збереженого списку зараз " +
-    "по акції (той самий товар або аналог тієї ж категорії); без них — найвигідніші пропозиції. Нічого не змінює.",
+    "по акції (той самий товар або аналог тієї ж категорії); без них — найвигідніші пропозиції. Нічого не змінює." + FORMAT_HINT,
   {
     wishes: z.array(z.string().min(2)).max(20).optional(),
     list_name: z.string().optional(),
@@ -1755,6 +1786,7 @@ server.tool(
     sort: z.enum(["discount", "saving", "unit_price"]).default("discount").describe("За % знижки, за сумою економії в грн або за ціною за кг/л"),
     limit: z.number().int().min(1).max(50).default(10).describe("Скільки товарів на групу"),
   },
+  READ_ONLY,
   async (args) => {
     try {
       return ok(await promoPicks(args));
