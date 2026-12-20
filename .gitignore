@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.mcpb
+# Локальні дані: результати evals (там є адреса й ім'я з акаунта), тестове місто/магазин, профіль браузера
+*.local.json
+*.local.*
+.atb-mcp/
+.atb-mcp-profile/
+browser-profile/

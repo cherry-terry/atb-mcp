@@ -1,0 +1,89 @@
+{
+  "$schema": "https://raw.githubusercontent.com/anthropics/mcpb/main/schemas/mcpb-manifest-v0.3.schema.json",
+  "manifest_version": "0.3",
+  "name": "atb-mcp",
+  "display_name": "АТБ (неофіційний)",
+  "version": "0.4.0",
+  "description": "Пошук товарів і цін, акції та кошик на atbmarket.com. Неофіційний інструмент, не пов'язаний з АТБ.",
+  "long_description": "Неофіційне розширення для Claude Desktop, яке працює з сайтом atbmarket.com через ваш системний браузер (Microsoft Edge або Google Chrome) у фоновому режимі.\n\n- Пошук товарів: ціни, стара ціна, ціна з карткою, ціна за кг/л, сегмент (власні марки АТБ чи інші бренди).\n- Акція «Економія» та інші акції, підбір вигідного від акцій.\n- Кошик: додавання (зокрема списком), зміна кількості, видалення. Замовлення розширення не оформлює і нічого не оплачує.\n- Заміни для відсутніх товарів, перевірка бюджету, збережені списки покупок.\n- Вибір магазину, для якого показуються ціни й наявність.\n\nДля кошика потрібно увійти в акаунт АТБ: попросіть Claude «увійди в АТБ», відкриється вікно браузера, де ви самі вводите номер телефону й код. Сесія та списки зберігаються лише на вашому комп'ютері.\n\nЦе неофіційний інструмент, не пов'язаний з ТОВ «АТБ-маркет» і не схвалений ним. Використовуйте його для особистих покупок, не для масового збору даних.",
+  "author": {
+    "name": "cherry-terry",
+    "url": "https://github.com/cherry-terry"
+  },
+  "license": "MIT",
+  "keywords": ["атб", "atb", "atbmarket", "покупки", "ціни", "кошик", "україна", "groceries", "ukraine"],
+  "server": {
+    "type": "node",
+    "entry_point": "src/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/src/index.js"],
+      "env": {
+        "ATB_DATA_DIR": "${user_config.data_dir}",
+        "ATB_BROWSER": "${user_config.browser}",
+        "ATB_MIN_DELAY_MS": "${user_config.min_delay_ms}",
+        "ATB_SHOW_BROWSER": "${user_config.show_browser}"
+      }
+    }
+  },
+  "tools": [
+    { "name": "atb_login", "description": "Відкрити вікно браузера, щоб пройти перевірку сайту й увійти в акаунт АТБ" },
+    { "name": "atb_logout", "description": "Вийти з акаунта: видалити сесію браузера на цьому комп'ютері" },
+    { "name": "atb_search_products", "description": "Пошук товарів: ціни, знижки, ціна за кг/л, сегмент" },
+    { "name": "atb_get_category", "description": "Товари зі сторінки категорії" },
+    { "name": "atb_get_product", "description": "Деталі одного товару" },
+    { "name": "atb_read_page", "description": "Текст і посилання будь-якої сторінки atbmarket.com" },
+    { "name": "atb_get_promotions", "description": "Акція «Економія», перелік акцій, товари акції" },
+    { "name": "atb_promo_picks", "description": "Що вигідно цього тижня за побажаннями або збереженим списком" },
+    { "name": "atb_get_cart", "description": "Вміст кошика, суми, вартість доставки" },
+    { "name": "atb_add_to_cart", "description": "Додати товар у кошик (на пряме прохання)" },
+    { "name": "atb_add_many", "description": "Додати список товарів, з лімітом бюджету й замінами" },
+    { "name": "atb_update_quantity", "description": "Змінити кількість товару в кошику" },
+    { "name": "atb_remove_from_cart", "description": "Видалити товар із кошика" },
+    { "name": "atb_get_store", "description": "Обраний магазин і спосіб отримання" },
+    { "name": "atb_find_stores", "description": "Магазини міста за назвою вулиці" },
+    { "name": "atb_set_store", "description": "Магазин, для якого показуються ціни й наявність" },
+    { "name": "atb_find_substitutes", "description": "Схожі товари в наявності на заміну" },
+    { "name": "atb_check_budget", "description": "Сума списку проти ліміту й план дешевших замін" },
+    { "name": "atb_save_list", "description": "Зберегти список покупок" },
+    { "name": "atb_get_lists", "description": "Збережені списки, з актуальними цінами за бажанням" },
+    { "name": "atb_add_list_to_cart", "description": "Додати збережений список у кошик" },
+    { "name": "atb_delete_list", "description": "Видалити збережений список" }
+  ],
+  "user_config": {
+    "browser": {
+      "type": "string",
+      "title": "Браузер",
+      "description": "auto — спершу Microsoft Edge, потім Google Chrome; або msedge, chrome, chromium. Використовується окремий профіль, ваш звичайний профіль браузера не чіпається.",
+      "required": false,
+      "default": "auto"
+    },
+    "data_dir": {
+      "type": "directory",
+      "title": "Папка даних",
+      "description": "Де зберігаються сесія браузера (вхід в АТБ) і списки покупок. Типово ~/.atb-mcp у вашій домашній папці.",
+      "required": false,
+      "default": "${HOME}/.atb-mcp"
+    },
+    "min_delay_ms": {
+      "type": "number",
+      "title": "Пауза між запитами, мс",
+      "description": "Мінімальна пауза між переходами на сайті, щоб не перевантажувати його.",
+      "required": false,
+      "default": 1500,
+      "min": 500,
+      "max": 10000
+    },
+    "show_browser": {
+      "type": "boolean",
+      "title": "Показувати вікно браузера",
+      "description": "Для налагодження: браузер працюватиме у видимому вікні, а не у фоні.",
+      "required": false,
+      "default": false
+    }
+  },
+  "compatibility": {
+    "platforms": ["win32", "darwin", "linux"],
+    "runtimes": { "node": ">=18.0.0" }
+  }
+}

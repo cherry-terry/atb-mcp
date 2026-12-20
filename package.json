@@ -1,0 +1,23 @@
+{
+  "name": "atb-mcp",
+  "version": "0.4.0",
+  "description": "Неофіційний MCP-сервер для пошуку товарів, цін і роботи з кошиком на atbmarket.com (Playwright + системний Edge/Chrome)",
+  "type": "module",
+  "license": "MIT",
+  "bin": { "atb-mcp": "src/index.js" },
+  "main": "src/index.js",
+  "files": ["src/", "README.md", "LICENSE"],
+  "scripts": {
+    "start": "node src/index.js",
+    "login": "node src/index.js --login",
+    "test:search": "node src/index.js --try \"молоко\"",
+    "evals": "node evals/run.mjs",
+    "pack:mcpb": "npx -y @anthropic-ai/mcpb pack . dist/atb-mcp.mcpb"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.17.0",
+    "playwright": "^1.56.0",
+    "zod": "^3.25.0"
+  },
+  "engines": { "node": ">=18" }
+}

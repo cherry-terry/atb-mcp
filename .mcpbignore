@@ -1,0 +1,22 @@
+# Що НЕ потрапляє в розширення .mcpb
+.git/
+.github/
+dist/
+*.mcpb
+evals/
+skills/
+*.local.json
+*.local.*
+.atb-mcp/
+.atb-mcp-profile/
+browser-profile/
+.gitignore
+.mcpbignore
+package-lock.json
+node_modules/.package-lock.json
+node_modules/**/*.md
+node_modules/**/*.map
+node_modules/**/*.d.ts
+node_modules/**/*.d.mts
+node_modules/**/*.d.cts
+docs/
