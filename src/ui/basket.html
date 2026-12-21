@@ -26,6 +26,7 @@ body{color:var(--ink);font:15px/1.4 var(--font)}
 .over .bar i{background:var(--warn)}
 .msg{color:var(--mut);font-size:14px}.msg b{color:var(--ok)}.over .msg b{color:var(--warn)}
 .tot{font-weight:700;font-size:16px}
+button:disabled{opacity:.6;cursor:default}
 button{margin-top:10px;width:100%;min-height:44px;border:0;border-radius:12px;background:var(--ink);color:var(--bg);font:600 15px var(--font);cursor:pointer}
 h3{margin:2px 2px 10px;font-size:16px}
 </style></head><body><div id="root"><div class="note">Готую картку…</div></div>
@@ -35,6 +36,9 @@ h3{margin:2px 2px 10px;font-size:16px}
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   const uah = (n) => Number(n || 0).toLocaleString("uk-UA", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   let seq = 0;
+  let last = null; // останній результат: перемальовуємо, коли стає відомо, що вміє клієнт
+  let caps = {};
+  let added = null; // результат додавання: щоб перемальовування не повернуло кнопку
   const waiting = {};
   const request = (method, params) => {
     const id = ++seq;
@@ -74,6 +78,11 @@ h3{margin:2px 2px 10px;font-size:16px}
     } else {
       html += `<div class="bud"><div class="bt"><span>🧾 ${d.count} позицій</span><span>${uah(d.grand_total)} грн</span></div>${d.delivery ? `<div class="msg">з доставкою ${uah(d.delivery)} грн</div>` : ""}</div>`;
     }
+    // Кнопка сама викликає інструмент сервера: натискає користувач, тож Claude не перепитує.
+    // Повідомлення в чат (ui/message) не годиться: клієнт позначає його як повідомлення картки, а не користувача.
+    if (added) html += added;
+    else if (caps.serverTools && d.basket_id && d.count && !d.over)
+      html += `<button data-add="${esc(d.basket_id)}">🛒 Додати в кошик</button><div class="note" id="st"></div>`;
     return html;
   }
 
@@ -92,7 +101,9 @@ h3{margin:2px 2px 10px;font-size:16px}
   }
 
   function draw(result) {
-    const d = result?.structuredContent;
+    last = result;
+    const data = result?.structuredContent;
+    const d = data?.card || (data?.mode ? data : null);
     if (!d) root.innerHTML = `<div class="note">${esc(result?.content?.[0]?.text?.slice(0, 300) || "Немає даних для картки.")}</div>`;
     else if (d.mode === "cart") root.innerHTML = drawCart(d);
     else if (d.mode === "list") root.innerHTML = drawList(d);
@@ -100,7 +111,32 @@ h3{margin:2px 2px 10px;font-size:16px}
     resize();
   }
 
-  root.addEventListener("click", (e) => {
+  root.addEventListener("click", async (e) => {
+    const add = e.target.closest("[data-add]");
+    if (add) {
+      add.disabled = true;
+      add.textContent = "Додаю… це може тривати до хвилини";
+      const res = await request("tools/call", { name: "atb_add_shown_basket", arguments: { basket_id: add.getAttribute("data-add") } });
+      const r = res?.structuredContent;
+      if (!res || res.isError || r?.card?.mode !== "cart") {
+        // Без відповіді невідомо, чи щось додалося. Повторне натискання безпечне: сервер додає список лише раз
+        const why = res?.content?.[0]?.text || "Не вдалося отримати відповідь. Перевір кошик, перш ніж додавати ще раз.";
+        add.disabled = false;
+        add.textContent = "🛒 Додати в кошик";
+        document.getElementById("st").textContent = `⚠️ ${why}`;
+        resize();
+        return;
+      }
+      added = `<div style="margin-top:14px">${drawCart(r.card)}</div>`;
+      draw(last);
+      if (caps.updateModelContext) {
+        const bad = (r.results || []).filter((x) => !x.ok).map((x) => x.product || x.url);
+        const text = `Користувач натиснув «Додати в кошик» у картці. Додано позицій: ${r.added}. ` +
+          (bad.length ? `Не додалися: ${bad.join("; ")}. ` : "") + `У кошику ${r.card.count} поз. на ${r.card.items_total} грн. Не додавай цей список удруге.`;
+        request("ui/update-model-context", { content: [{ type: "text", text }] });
+      }
+      return;
+    }
     const el = e.target.closest("[data-url]");
     if (!el) return;
     const url = el.getAttribute("data-url");
@@ -117,9 +153,9 @@ h3{margin:2px 2px 10px;font-size:16px}
 
   new ResizeObserver(resize).observe(root);
   request("ui/initialize", {
-    appInfo: { name: "atb-basket", version: "0.4.2" },
+    appInfo: { name: "atb-basket", version: "0.4.3" },
     appCapabilities: { availableDisplayModes: ["inline"] },
     protocolVersion: "2026-01-26",
-  }).then((res) => { applyContext(res?.hostContext); notify("ui/notifications/initialized", {}); });
+  }).then((res) => { applyContext(res?.hostContext); caps = res?.hostCapabilities || {}; notify("ui/notifications/initialized", {}); if (last) draw(last); });
 }
 </script></body></html>

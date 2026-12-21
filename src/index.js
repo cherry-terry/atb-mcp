@@ -34,13 +34,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-const VERSION = "0.4.2";
+const VERSION = "0.4.3";
 
 /** Значення змінної середовища; порожнє або непідставлене "${user_config...}" вважаємо відсутнім. */
 const cfg = (k) => {
@@ -84,6 +85,78 @@ let contextHeadless = HEADLESS;
 let browserUsed = null;
 let lastNavAt = 0;
 
+// Claude Desktop може тримати кілька копій сервера одночасно (наприклад, окрему для кнопок у картках), а профіль браузера
+// водночас відкриває лише один процес. Тому копії ділять його через файл-замок: власник раз на секунду оновлює замок,
+// а коли інша копія просить профіль і поточної роботи немає — закриває свій браузер і звільняє замок.
+const LOCK_FILE = path.join(DATA_DIR, "browser.lock");
+const WANT_FILE = path.join(DATA_DIR, "browser.want");
+const LOCK_STALE_MS = 10000;
+const LOCK_WAIT_MS = 60000;
+const LOCK_ID = `${process.pid}-${Date.now()}`;
+let lockTimer = null;
+let busyPages = 0;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const readFileOr = (file, fallback) => {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return fallback;
+  }
+};
+const fileAge = (file) => {
+  try {
+    return Date.now() - fs.statSync(file).mtimeMs;
+  } catch {
+    return null;
+  }
+};
+
+async function acquireProfile() {
+  if (lockTimer) return;
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      fs.writeFileSync(LOCK_FILE, LOCK_ID, { flag: "wx" });
+      await sleep(50);
+      if (readFileOr(LOCK_FILE) === LOCK_ID) break;
+    } catch (e) {
+      // EPERM/EBUSY: Windows ще видаляє старий файл
+      if (!["EEXIST", "EPERM", "EBUSY"].includes(e.code)) throw e;
+    }
+    // Власник не оновлює замок — його процес завершився
+    if ((fileAge(LOCK_FILE) ?? 0) > LOCK_STALE_MS) fs.rmSync(LOCK_FILE, { force: true });
+    else if (Date.now() > deadline) {
+      throw new Error(
+        "Браузер АТБ зайнятий іншою копією розширення. Якщо відкрито вікно входу в АТБ, закрий його. " +
+          "Якщо ні, спробуй ще раз за хвилину."
+      );
+    } else {
+      try {
+        fs.writeFileSync(WANT_FILE, LOCK_ID);
+      } catch {}
+    }
+    await sleep(300);
+  }
+  fs.rmSync(WANT_FILE, { force: true });
+  lockTimer = setInterval(() => {
+    try {
+      fs.utimesSync(LOCK_FILE, new Date(), new Date());
+    } catch {}
+    const wanted = (fileAge(WANT_FILE) ?? Infinity) < 5000 && readFileOr(WANT_FILE) !== LOCK_ID;
+    // Вікно входу (видимий браузер) не закриваємо: ним користується людина
+    if (wanted && busyPages === 0 && contextPromise && (contextHeadless || !HEADLESS)) closeContext();
+  }, 1000);
+  lockTimer.unref();
+}
+
+function releaseProfile() {
+  if (!lockTimer) return;
+  clearInterval(lockTimer);
+  lockTimer = null;
+  if (readFileOr(LOCK_FILE) === LOCK_ID) fs.rmSync(LOCK_FILE, { force: true });
+}
+
 function browserCandidates() {
   if (BROWSER !== "auto") return [BROWSER];
   return process.platform === "win32" ? ["msedge", "chrome", "chromium"] : ["chrome", "msedge", "chromium"];
@@ -120,16 +193,22 @@ async function launchBrowser(headless) {
 
 function startContext(headless) {
   contextHeadless = headless;
-  const p = launchBrowser(headless).then(
+  const closing = closingPromise;
+  const p = closing.then(acquireProfile).then(() => launchBrowser(headless)).then(
     (ctx) => {
       // Користувач закрив вікно (після atb_login) — наступний виклик запустить браузер знову, у фоні
       ctx.on("close", () => {
-        if (contextPromise === p) contextPromise = null;
+        if (contextPromise !== p) return;
+        contextPromise = null;
+        releaseProfile();
       });
       return ctx;
     },
     (e) => {
-      if (contextPromise === p) contextPromise = null;
+      if (contextPromise === p) {
+        contextPromise = null;
+        releaseProfile();
+      }
       throw e;
     }
   );
@@ -141,12 +220,19 @@ async function getContext() {
   return contextPromise || startContext(HEADLESS);
 }
 
-async function closeContext() {
+let closingPromise = Promise.resolve();
+/** Закриває браузер і звільняє профіль. Новий запуск чекає, поки закриття завершиться. */
+function closeContext() {
   const p = contextPromise;
   contextPromise = null;
-  if (!p) return;
-  const ctx = await p.catch(() => null);
-  await ctx?.close().catch(() => {});
+  if (p) {
+    closingPromise = closingPromise.then(async () => {
+      const ctx = await p.catch(() => null);
+      await ctx?.close().catch(() => {});
+      releaseProfile();
+    });
+  }
+  return closingPromise;
 }
 
 function assertAtbUrl(url) {
@@ -163,14 +249,39 @@ async function isChallenge(page) {
   return (await page.locator("#challenge-form, #cf-challenge-running, iframe[src*='challenges.cloudflare']").count()) > 0;
 }
 
+/** Черга переходів: паралельні виклики чекають один за одним, тож пауза MIN_DELAY_MS діє і для них. */
+let navQueue = Promise.resolve();
+function navTurn() {
+  const turn = navQueue.then(async () => {
+    const wait = lastNavAt + MIN_DELAY_MS - Date.now();
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    lastNavAt = Date.now();
+  });
+  navQueue = turn;
+  return turn;
+}
+
+/** Зміни кошика виконуються по черзі: інакше два одночасні додавання читають ту саму стару кількість. */
+let cartQueue = Promise.resolve();
+function withCartLock(fn) {
+  const run = cartQueue.then(fn);
+  cartQueue = run.catch(() => {});
+  return run;
+}
+
 /** Відкриває сторінку, чекає на рендер і проходження захисту. */
 async function openPage(url) {
-  const wait = lastNavAt + MIN_DELAY_MS - Date.now();
-  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-  lastNavAt = Date.now();
+  await navTurn();
 
-  const ctx = await getContext();
-  const page = await ctx.newPage();
+  busyPages++; // поки сторінка відкрита, профіль іншій копії не віддаємо
+  let page;
+  try {
+    page = await (await getContext()).newPage();
+  } catch (e) {
+    busyPages--;
+    throw e;
+  }
+  page.once("close", () => busyPages--);
   try {
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
 
@@ -400,7 +511,7 @@ function parseSize(title) {
 }
 
 function segmentOf(brand, title) {
-  const s = `${brand || ""} ${title || ""}`;
+  const s = normText(`${brand || ""} ${title || ""}`);
   if (OWN_PREMIUM_RE.test(s)) return { own_brand: true, segment: "medium" };
   if (OWN_BUDGET_RE.test(s)) return { own_brand: true, segment: "low" };
   return { own_brand: false, segment: "medium" };
@@ -435,7 +546,8 @@ async function scrapeListing(url, limit) {
   const page = await openPage(url);
   try {
     const items = (await page.evaluate(extractListingInPage, limit)).map(enrichItem);
-    return { page_url: page.url(), count: items.length, items };
+    const header = await readStoreHeader(page).catch(() => []);
+    return { page_url: page.url(), ...storeInfo(header), count: items.length, items };
   } finally {
     await page.close().catch(() => {});
   }
@@ -469,22 +581,28 @@ async function readPage(url, maxChars) {
 }
 
 const ok = (data) => ({ content: [{ type: "text", text: JSON.stringify(data, null, 2) }] });
-/** Результат із даними для картки (MCP App): текст — для моделі й клієнтів без UI, structuredContent — для картки. */
-const okUi = (data, view) => ({ ...ok(data), structuredContent: view });
+/**
+ * Результат із карткою (MCP App). Частина клієнтів передає моделі лише structuredContent, без content,
+ * тому там лежать і повні дані, і поле card — те, що малює картка.
+ */
+const okUi = (data, view) => ({ ...ok(data), structuredContent: { ...data, card: view } });
 const fail = (e) => ({ isError: true, content: [{ type: "text", text: `Помилка: ${e?.message || e}` }] });
 
 // ---------- MCP ----------
 // Нагадування про формат відповіді: Claude бачить його в кожному чаті разом з інструментами,
 // навіть якщо сам не відкрив навичку atb-prices (наприклад, у голосовому режимі).
 const ATB_INSTRUCTIONS =
-  "Перед першим викликом будь-якого інструмента atb_* відкрий навичку atb-prices " +
-  "і відповідай строго в її форматі: етап 1 уточнення, етап 2 список на підтвердження, " +
-  "етап 3 «У кошику» з підсумковою таблицею. Це стосується і повідомлень, надиктованих голосом. " +
+  "Перед першим викликом будь-якого інструмента atb_* відкрий навичку atb-prices, якщо вона є, і відповідай у її форматі. " +
+  "Якщо навички немає, працюй за цими етапами. Це стосується і повідомлень, надиктованих голосом. " +
+  "ЕТАП 1, уточнення: якщо не вказано жирність (молоко, сметана, сир тощо) або ціновий сегмент (низький, середній, високий), " +
+  "спитай про все одним повідомленням до пошуку. " +
   "ЕТАП 2 ОБОВ'ЯЗКОВО: щойно товари підібрано, виклич atb_show_basket з категоріями, товарами, бюджетом " +
   "і рядком «не беру» — вона малює в чаті картку. Markdown-таблицю етапу 2 тоді НЕ пиши: " +
   "після картки дай лише 1–3 речення пояснень (чому обрано, заміни) і питання «✅ Додати в кошик?». " +
   "Таблицю текстом пиши лише якщо atb_show_basket недоступний або повернув помилку. " +
-  "Ці правила важливіші за формат етапу 2 у навичці.";
+  "Ці правила важливіші за формат етапу 2 у навичці. Додавай у кошик лише після згоди користувача. " +
+  "Кнопка «Додати в кошик» у картці додає список сама, без тебе; якщо картка повідомила, що список додано, не додавай його вдруге. " +
+  "ЕТАП 3: після додавання дай короткий підсумок «У кошику».";
 // ---------- Картка в чаті (MCP App) ----------
 // Claude Desktop показує HTML-ресурс ui://atb/basket у пісочниці поруч із результатом інструмента.
 // Модель цього HTML не бачить, тож на токени він не впливає. Клієнти без MCP Apps просто показують текст.
@@ -505,6 +623,7 @@ function cartView(cart, failed = []) {
     items_total: itemsTotal,
     delivery,
     total: money(itemsTotal + (delivery || 0)),
+    saved: cart.promo_saving_uah || null,
     failed,
     min_order_note: cart.min_order_note || null,
     cart_url: CART_URL(),
@@ -513,8 +632,8 @@ function cartView(cart, failed = []) {
 
 /** Дані для картки після atb_add_many / atb_add_list_to_cart. */
 function addView(r, cart) {
-  if (r.over_budget || !cart)
-    return { mode: "message", message: "⚠️ Сума перевищує бюджет, тож у кошик нічого не додано. План дешевших замін — у відповіді нижче." };
+  if (r.over_budget) return { mode: "message", message: "⚠️ Сума перевищує бюджет, тож у кошик нічого не додано. План дешевших замін — у відповіді нижче." };
+  if (!cart) return { mode: "message", message: `⚠️ ${r.message || "У кошик нічого не додано."}` };
   const failed = (r.results || []).filter((x) => !x.ok).map((x) => `${x.product || x.url}: ${x.error}`);
   return cartView(cart, failed);
 }
@@ -641,21 +760,37 @@ async function cartApi(page, body) {
 async function productCartInfo(page, url) {
   const info = await page.evaluate(async (u) => {
     const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
-    const r = await fetch(u, { credentials: "include" });
+    let r = await fetch(u, { credentials: "include" });
+    if (r.status >= 500 || r.status === 429) {
+      await new Promise((ok) => setTimeout(ok, 1500));
+      r = await fetch(u, { credentials: "include" });
+    }
     const html = await r.text();
     const d = new DOMParser().parseFromString(html, "text/html");
     const h1 = clean(d.querySelector("h1")?.textContent);
     if (r.status === 404 || /помилка\s*404|сторінку не знайдено/i.test(`${h1} ${d.title}`)) return { not_found: true };
+    if (!r.ok || !h1) return { http_error: r.status };
+    // Для відсутніх товарів сайт не показує ціну в блоці купівлі, але вона (і наявність) є в JSON-LD
+    let offer = null;
+    for (const s of d.querySelectorAll("script[type='application/ld+json']")) {
+      try {
+        const data = JSON.parse(s.textContent);
+        const p = (Array.isArray(data) ? data : data["@graph"] || [data]).find((x) => x && /Product/i.test(x["@type"]));
+        if (p) offer = Array.isArray(p.offers) ? p.offers[0] : p.offers;
+      } catch {}
+      if (offer) break;
+    }
     const box =
       d.querySelector(".product-about__buy-row .b-addToCart") ||
       d.querySelector(".product-about .b-addToCart") ||
       Array.from(d.querySelectorAll(".b-addToCart")).find((b) => !b.closest(".catalog-item"));
     const priceEl = d.querySelector(".product-about__buy-row .product-price__top");
-    const price = Number(clean(priceEl?.textContent).replace(/[^\d.]/g, "").replace(/^\./, "")) || null;
-    const outOfStock = /немає в наявності|закінчився/i.test(clean(d.querySelector(".product-about")?.textContent));
-    return { title: h1, price_uah: price, out_of_stock: outOfStock || !box, data: box ? { ...box.dataset } : null };
+    const price = Number(clean(priceEl?.textContent).replace(/[^\d.]/g, "").replace(/^\./, "")) || Number(offer?.price) || null;
+    const outOfStock = (offer?.availability && !/InStock/i.test(offer.availability)) || /немає в наявності|закінчився/i.test(clean(d.querySelector(".product-about")?.textContent));
+    return { title: h1, price_uah: price, out_of_stock: !!outOfStock || !box, data: box ? { ...box.dataset } : null };
   }, url);
-  if (info.not_found) throw new Error(`Товар не знайдено (сторінка 404): ${url}`);
+  if (info.not_found) throw Object.assign(new Error(`Товар не знайдено (сторінка 404): ${url}`), { notFound: true });
+  if (info.http_error) throw new Error(`Не вдалося відкрити сторінку товару (HTTP ${info.http_error}): ${url}. Спробуйте ще раз.`);
   info.category = info.data?.category || null;
   info.brand = info.data?.brand || null;
   info.sold_by = info.data ? (info.data.currentMeasure === "weight" ? "weight" : "unit") : null;
@@ -665,7 +800,12 @@ async function productCartInfo(page, url) {
 const roundQty = (q, measure, step) => {
   if (measure === 1) {
     const s = Number(step) > 0 ? Number(step) : 0.1;
-    return Math.max(0, Math.round(q / s) * s).toFixed(3).replace(/\.?0+$/, "");
+    // Додатну вагу не округлюємо до нуля: для сайту 0 означає «видалити»
+    const steps = q > 0 ? Math.max(1, Math.round(q / s)) : 0;
+    return (steps * s).toFixed(3).replace(/\.?0+$/, "");
+  }
+  if (Math.abs(q - Math.round(q)) > 0.001) {
+    throw new Error(`Цей товар продається поштучно, а передано ${q}. Вкажіть цілу кількість; кошик не змінено.`);
   }
   return String(Math.max(0, Math.round(q)));
 };
@@ -720,6 +860,7 @@ function extractCartInPage() {
     empty: items.length === 0,
     items,
     items_total_uah: num(totalText),
+    promo_saving_uah: num(document.body.innerText.match(/Акції на товари\s*(\d[\d\s]*(?:[.,]\d+)?)\s*грн/i)?.[1]),
     min_order_note: clean(document.querySelector(".cart-total")?.textContent).match(/Мінімальна сума замовлення[^.]*?\d+\s*грн/i)?.[0] || null,
   };
 }
@@ -741,6 +882,26 @@ async function checkLoggedIn(page) {
     .catch(() => null);
 }
 
+/** Вартість доставки з API кошика: число або null, якщо сайт її ще не знає. */
+const deliveryOf = (api) => {
+  const n = Number(api?.deliveryCost);
+  if (api?.deliveryCost == null || api.deliveryCost === "" || !Number.isFinite(n)) return null;
+  try {
+    fs.writeFileSync(STATE_FILE, JSON.stringify({ delivery_uah: n }));
+  } catch {}
+  return n;
+};
+// Остання відома вартість доставки: щоб картка рахувала її в бюджеті, навіть якщо Claude її не передав
+const STATE_FILE = path.join(DATA_DIR, "state.json");
+const lastDelivery = () => {
+  if (!((fileAge(STATE_FILE) ?? Infinity) < 24 * 3600 * 1000)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(STATE_FILE, "utf8")).delivery_uah ?? null;
+  } catch {
+    return null;
+  }
+};
+
 async function readCartPage(page, { reload = false } = {}) {
   if (reload || !/\/shop\/cart/.test(page.url())) {
     await page.goto(CART_URL(), { waitUntil: "domcontentloaded", timeout: 45000 });
@@ -756,7 +917,7 @@ async function readCartPage(page, { reload = false } = {}) {
   const api = await cartApi(page).catch(() => null);
   if (api) {
     cart.total_uah = api.totalSum ?? null;
-    cart.delivery_cost_uah = api.deliveryCost ?? null;
+    cart.delivery_cost_uah = deliveryOf(api);
   }
   return cart;
 }
@@ -789,9 +950,9 @@ function findCartItem(cart, { url, name }) {
     if (!hit) throw new Error(`Цього товару немає в кошику: ${url}`);
     return hit;
   }
-  const words = String(name || "").toLowerCase().split(/\s+/).filter(Boolean);
+  const words = normText(name).split(/\s+/).filter(Boolean);
   if (!words.length) throw new Error("Вкажіть url або name товару з кошика.");
-  const hits = cart.items.filter((i) => words.every((w) => i.title.toLowerCase().includes(w)));
+  const hits = cart.items.filter((i) => words.every((w) => normText(i.title).includes(w)));
   if (hits.length === 1) return hits[0];
   if (!hits.length) throw new Error(`У кошику немає товару, що містить «${name}». Є: ${cart.items.map((i) => i.title).join("; ")}`);
   throw new Error(`«${name}» підходить до кількох товарів: ${hits.map((i) => i.title).join("; ")}. Уточніть назву або передайте url.`);
@@ -801,19 +962,46 @@ function findCartItem(cart, { url, name }) {
  * Додає товари в кошик. mode "add" — до наявної кількості додається нова; "set" — кількість замінюється.
  * Для вагових товарів quantity — кілограми (крок 0.1), для штучних — штуки.
  */
-async function addItems(list, mode = "add", { budget_uah = null, substitutes = true } = {}) {
-  const page = await openCartPage({ requireLogin: true });
+const addItems = (list, mode, opts) => withCartLock(() => addItemsNow(mergeDuplicates(list), mode, opts));
+
+/** Той самий товар кілька разів у списку — одна позиція із сумарною кількістю. */
+function mergeDuplicates(list) {
+  const out = [];
+  for (const it of list) {
+    const same = out.find((x) => samePath(x.url, it.url));
+    if (same) same.quantity = Math.round((same.quantity + it.quantity) * 1000) / 1000;
+    else out.push({ ...it });
+  }
+  return out;
+}
+
+async function addItemsNow(list, mode = "add", { budget_uah = null, substitutes = true } = {}) {
+  const page = await openCartPage({ requireLogin: true }).catch((e) => {
+    e.nothingChanged = true; // до змін кошика не дійшло — безпечно спробувати ще раз
+    throw e;
+  });
   try {
     // Ліміт бюджету: спершу оцінюємо суму; якщо не вкладаємося — нічого не додаємо, повертаємо план
     if (budget_uah != null) {
       const plan = await budgetPlan(page, list, { budget_uah, include_cart: true, mode });
+      if (plan.price_unknown.length && !(plan.estimated_total_uah > budget_uah)) {
+        return {
+          added: 0,
+          failed: 0,
+          budget_unknown: true,
+          message:
+            `Не вдалося дізнатися ціну: ${plan.price_unknown.join("; ")}. Перевірити ліміт ${budget_uah} грн неможливо, ` +
+            "тож у кошик нічого не додано. Спробуй ще раз або прибери ці товари зі списку.",
+          budget: plan,
+        };
+      }
       if (!plan.within_budget) {
         return {
           added: 0,
           failed: 0,
           over_budget: true,
           message:
-            `Сума ${plan.estimated_total_uah} грн перевищує ліміт ${budget_uah} грн на ${plan.over_by_uah} грн, ` +
+            `Сума ${plan.estimated_total_uah} грн${plan.delivery_uah ? ` (з доставкою ${plan.delivery_uah} грн)` : ""} перевищує ліміт ${budget_uah} грн на ${plan.over_by_uah} грн, ` +
             "тож у кошик нічого не додано. Покажи користувачу план замін і, якщо він погодиться, додай змінений список.",
           budget: plan,
         };
@@ -827,7 +1015,7 @@ async function addItems(list, mode = "add", { budget_uah = null, substitutes = t
         const info = await productCartInfo(page, assertAtbUrl(url));
         r.product = info.title;
         r.price_uah = info.price_uah;
-        if (!info.data) {
+        if (!info.data || info.out_of_stock) {
           r._missing = info;
           throw new Error(`«${info.title}» зараз немає в наявності в обраному магазині.`);
         }
@@ -890,12 +1078,14 @@ async function addItems(list, mode = "add", { budget_uah = null, substitutes = t
   }
 }
 
-async function updateCartItem({ url, name, quantity }) {
+const updateCartItem = (args) => withCartLock(() => updateCartItemNow(args));
+
+async function updateCartItemNow({ url, name, quantity }) {
   const page = await openCartPage({ requireLogin: true });
   try {
     const cart = await readCartPage(page);
     const line = findCartItem(cart, { url, name });
-    await setQuantity(page, line._data, quantity);
+    const sent = await setQuantity(page, line._data, quantity);
     const after = await readCartPage(page, { reload: true });
     const now = after.items.find((i) => i.item_id === line.item_id);
     const removed = quantity === 0;
@@ -906,6 +1096,10 @@ async function updateCartItem({ url, name, quantity }) {
       previous_quantity: line.quantity_text,
       quantity: removed ? 0 : now?.quantity_text ?? null,
       removed: removed && !now,
+      note:
+        now && Math.abs((now.quantity ?? -1) - sent.sent_quantity) > 0.001
+          ? `У кошику ${now.quantity_text}, а не ${sent.sent_quantity}: можливо, діє обмеження кількості.`
+          : undefined,
       error: ok ? undefined : removed ? "Товар досі в кошику." : "Товар зник із кошика.",
       cart_total_uah: after.total_uah ?? after.items_total_uah,
       cart_items_count: after.items.length,
@@ -965,7 +1159,7 @@ withUi(server.tool(
       .positive()
       .optional()
       .describe(
-        "Ліміт суми кошика в грн (разом із тим, що вже в кошику). Якщо сума більша — нічого не додається, " +
+        "Ліміт суми в грн разом із доставкою й тим, що вже в кошику. Якщо сума більша — нічого не додається, " +
           "повертається план дешевших замін (over_budget: true)"
       ),
   },
@@ -1038,10 +1232,47 @@ server.registerResource(
   async () => ({ contents: [{ uri: BASKET_URI, mimeType: UI_MIME, text: fs.readFileSync(BASKET_HTML_PATH, "utf8") }] })
 );
 
+// Показані списки: кнопка в картці передає лише basket_id, а товари беруться звідси. Зберігаються у файлах, бо кнопку
+// може обслуговувати інша копія сервера. Перейменування файла на .used атомарне, тож список додається лише раз.
+// Через 12 годин картка не діє: ціни вже могли змінитися.
+const BASKETS_DIR = path.join(DATA_DIR, "baskets");
+const BASKET_TTL_MS = 12 * 3600 * 1000;
+const basketFile = (id, used) => path.join(BASKETS_DIR, `${id}${used ? ".used" : ".json"}`);
+function rememberBasket(items) {
+  if (!items.length || items.some((i) => !i.url || !i.quantity)) return null;
+  try {
+    fs.mkdirSync(BASKETS_DIR, { recursive: true });
+    for (const f of fs.readdirSync(BASKETS_DIR)) {
+      const file = path.join(BASKETS_DIR, f);
+      if (/^[0-9a-f-]{36}\.(json|used)$/.test(f) && fileAge(file) > BASKET_TTL_MS) fs.rmSync(file, { force: true });
+    }
+    const id = randomUUID();
+    fs.writeFileSync(basketFile(id), JSON.stringify(items.map(({ url, quantity }) => ({ url, quantity }))));
+    return id;
+  } catch (e) {
+    log("не вдалося зберегти список для кнопки:", e.message);
+    return null; // картка буде без кнопки
+  }
+}
+/** Забирає список для додавання; другий виклик із тим самим id отримає помилку. */
+function claimBasket(id) {
+  if (fs.existsSync(basketFile(id, true))) throw new Error("Цей список уже додано. Перевір кошик.");
+  const age = fileAge(basketFile(id));
+  if (age == null || age > BASKET_TTL_MS) throw new Error("Ця картка застаріла. Попроси Claude показати список ще раз.");
+  try {
+    fs.renameSync(basketFile(id), basketFile(id, true));
+  } catch {
+    throw new Error("Цей список уже додано. Перевір кошик.");
+  }
+  return JSON.parse(fs.readFileSync(basketFile(id, true), "utf8"));
+}
+const unclaimBasket = (id) => fs.renameSync(basketFile(id, true), basketFile(id));
+
 const basketItemSchema = z.object({
   name: z.string().describe("Коротка назва для людини, напр. 'Свинина, ошийок'"),
   url: z.string().optional().describe("Посилання на товар atbmarket.com"),
   qty: z.string().optional().describe("Вага/кількість дрібним шрифтом, напр. '1,2 кг', '× 2', '10 шт'"),
+  quantity: z.number().positive().max(50).optional().describe("Кількість числом: штуки або кг для вагових. Разом з url потрібна для кнопки «Додати в кошик», тож передавай завжди"),
   price: z.number().nonnegative().describe("Сума рядка в грн (ціна × кількість)"),
   promo: z.boolean().optional().describe("Акційний товар (🔥)"),
   segment: z.enum(["low", "medium", "deluxe", "high"]).optional().describe("low — «Своя Лінія» та інші власні марки АТБ (СЛ), deluxe — De Luxe (DL)"),
@@ -1065,14 +1296,15 @@ server.registerTool(
         .min(1)
         .max(15),
       budget_uah: z.number().positive().optional().describe("Бюджет користувача, якщо названо"),
-      delivery_uah: z.number().nonnegative().optional().describe("Вартість доставки, якщо відома (з atb_get_cart)"),
+      delivery_uah: z.number().nonnegative().optional().describe("Вартість доставки, якщо відома (з atb_get_cart або atb_check_budget): входить у бюджет. Якщо не передати, сервер підставить останню відому, тож не пиши в notes, що доставку не враховано"),
       not_buying: z.array(z.string()).max(20).optional().describe("Що не беремо, бо є вдома (для рецептів)"),
       notes: z.array(z.string()).max(6).optional().describe("Короткі примітки: заміни, відсутні товари"),
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
     _meta: UI_META,
   },
-  async ({ categories, budget_uah, delivery_uah, not_buying, notes }) => {
+  async ({ categories, budget_uah, delivery_uah: deliveryArg, not_buying, notes }) => {
+    const delivery_uah = deliveryArg ?? lastDelivery() ?? undefined;
     const all = categories.flatMap((c) => c.items);
     const counted = all.filter((i) => !i.unavailable);
     const itemsTotal = money(counted.reduce((s, i) => s + i.price, 0));
@@ -1081,6 +1313,7 @@ server.registerTool(
     const left = budget_uah ? money(budget_uah - grand) : null;
     const view = {
       mode: "list",
+      basket_id: rememberBasket(counted),
       categories: categories.map((c) => ({ title: c.title, items: c.items.map((i) => ({ ...i, line_total: i.price })) })),
       count: counted.length,
       items_total: itemsTotal,
@@ -1101,7 +1334,31 @@ server.registerTool(
       (delivery_uah != null ? ` (з доставкою ${delivery_uah} грн)` : "") +
       (budget_uah ? (view.over ? `; перевищує бюджет ${budget_uah} грн на ${-left} грн` : `; у межах бюджету ${budget_uah} грн, лишається ${left} грн`) : "") +
       ". Не переписуй таблицю текстом. Якщо бюджет перевищено, запропонуй дешевші заміни; інакше спитай «✅ Додати в кошик?».";
-    return { content: [{ type: "text", text: summary }], structuredContent: view };
+    return { content: [{ type: "text", text: summary }], structuredContent: { message: summary, card: view } };
+  }
+);
+
+server.registerTool(
+  "atb_add_shown_basket",
+  {
+    title: "Додати показаний список у кошик",
+    description:
+      "Службовий інструмент для кнопки «Додати в кошик» у картці atb_show_basket. Сам не викликай: після згоди в чаті використовуй atb_add_many. " +
+      "Змінює кошик користувача. Замовлення НЕ оформлює.",
+    inputSchema: { basket_id: z.string().uuid().describe("Ідентифікатор списку з картки") },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async ({ basket_id }) => {
+    let items;
+    try {
+      items = claimBasket(basket_id);
+      const { _cart, ...r } = await addItems(items, "add");
+      return okUi({ cart_url: CART_URL(), ...r }, addView(r, _cart));
+    } catch (e) {
+      if (items && e?.nothingChanged) unclaimBasket(basket_id);
+      return fail(e);
+    }
   }
 );
 
@@ -1152,8 +1409,9 @@ server.tool(
 // ---------- Магазин ----------
 const DELIVERY_TYPES = { 0: "pickup", 1: "address_delivery", 9: "nova_poshta" };
 
-async function readStoreInPage(page) {
-  const header = await page.evaluate(() => {
+/** Рядки шапки сайту з обраним містом і магазином; порожній масив, якщо шапки немає. */
+async function readStoreHeader(page) {
+  return page.evaluate(() => {
     const els = Array.from(document.querySelectorAll(".top-header__store"));
     const el = els.find((e) => e.offsetParent !== null) || els[0];
     if (!el) return [];
@@ -1169,13 +1427,31 @@ async function readStoreInPage(page) {
     }
     return lines;
   });
+}
+
+const storeChosen = (header) => header.length > 0 && !/обрати спосіб доставки/i.test(header.join(" "));
+
+/** Для якого магазину показано ціни (або попередження, якщо магазин не обрано). */
+function storeInfo(header) {
+  if (!header.length) return {};
+  if (storeChosen(header)) return { prices_for_store: header.join(", ") };
+  return {
+    prices_for_store: null,
+    store_warning:
+      "Магазин не обрано, тож ціни й наявність орієнтовні. Скажи про це користувачу й запропонуй назвати місто та вулицю " +
+      "(atb_find_stores, потім atb_set_store).",
+  };
+}
+
+async function readStoreInPage(page) {
+  const header = await readStoreHeader(page);
   const info = await page
     .evaluate(async () => {
       const r = await fetch("/site/delivery-info", { headers: { "X-Requested-With": "XMLHttpRequest" }, credentials: "include" });
       return r.json();
     })
     .catch(() => null);
-  const chosen = header.length && !/обрати спосіб доставки/i.test(header.join(" "));
+  const chosen = storeChosen(header);
   const storeLine = header.slice(1).join(" ") || null;
   return {
     chosen: !!chosen,
@@ -1363,7 +1639,7 @@ server.tool(
   async ({ city, store, store_id }) => {
     try {
       if (!store && !store_id) return fail("Вкажіть store_id (з atb_find_stores) або частину адреси store.");
-      const r = await setStore({ city, store, store_id });
+      const r = await withCartLock(() => setStore({ city, store, store_id }));
       return r.error && !r.stores ? fail(r.error) : ok(r);
     } catch (e) {
       return fail(e);
@@ -1378,12 +1654,17 @@ const fatOf = (t) => {
   const m = String(t || "").match(/(\d+(?:[.,]\d+)?)\s*%/);
   return m ? Number(m[1].replace(",", ".")) : null;
 };
-const STOP_WORDS = new Set(["та", "або", "для", "без", "від", "при", "шт", "уп", "упак", "пак"]);
+// Сайт місцями пише назви впереміш латиницею й кирилицею («Сиp напiвтвepдий») — зводимо такі слова до кирилиці
+const LOOKALIKES = { a: "а", b: "в", c: "с", e: "е", h: "н", i: "і", k: "к", m: "м", o: "о", p: "р", t: "т", x: "х", y: "у" };
+const normText = (t) =>
+  String(t || "")
+    .toLowerCase()
+    .replace(/[a-zа-яіїєґ]+/g, (w) => (/[а-яіїєґ]/.test(w) ? w.replace(/[abcehikmoptxy]/g, (c) => LOOKALIKES[c]) : w));
+const STOP_WORDS = new Set(["та", "або", "для", "без", "від", "при", "шт", "уп", "упак", "пак", "бут"]);
 /** Ключові слова назви: без чисел, розмірів, відсотків, лапок і слів бренду. */
 function keywords(title, brand) {
-  const b = String(brand || "").toLowerCase();
-  return String(title || "")
-    .toLowerCase()
+  const b = normText(brand);
+  return normText(title)
     .replace(/["«»“”'’ʼ`]/g, " ")
     .replace(/\d+(?:[.,]\d+)?\s*(?:%|кг|гр|г|мл|л|шт)?/gi, " ")
     .split(/[\s,.;:()\/+×*-]+/)
@@ -1425,7 +1706,7 @@ async function findSubstitutes(orig, { limit = 5, max_price_uah = null, prefer =
   let matched = cat ? pool.filter((it) => String(it.category || "").toLowerCase() === cat) : [];
   const kwStems = kw.slice(0, 2).map(stem);
   if (!matched.length && kwStems.length) {
-    matched = pool.filter((it) => String(it.title).toLowerCase().includes(kwStems[0]));
+    matched = pool.filter((it) => normText(it.title).includes(kwStems[0]));
   }
   if (!matched.length && !orig.url) matched = pool;
   if (orig.sold_by) matched = matched.filter((it) => !it.sold_by || it.sold_by === orig.sold_by);
@@ -1503,13 +1784,14 @@ async function priceItems(page, items) {
       const info = await productCartInfo(page, assertAtbUrl(it.url));
       r.title = info.title || r.title;
       r.price_uah = info.price_uah;
-      r.in_stock = !!info.data;
+      r.in_stock = !!info.data && !info.out_of_stock;
       r.category = info.category;
       r.brand = info.brand;
       r.sold_by = info.sold_by || it.sold_by || null;
       r.line_total_uah = r.in_stock && info.price_uah != null ? money(info.price_uah * it.quantity) : 0;
     } catch (e) {
-      r.in_stock = false;
+      // Сторінка не відкрилася — наявність і ціна невідомі, це не те саме, що «немає в наявності»
+      r.in_stock = e?.notFound ? false : null;
       r.error = e?.message || String(e);
       r.line_total_uah = 0;
     }
@@ -1519,9 +1801,15 @@ async function priceItems(page, items) {
   return out;
 }
 
+/** Товари, ціну яких не вдалося дізнатися: рахувати їх як 0 грн не можна. */
+const priceUnknown = (priced) =>
+  priced.filter((i) => i.in_stock === null || (i.in_stock && i.price_uah == null)).map((i) => i.title || i.url);
+
 /** Оцінка суми списку проти ліміту і, якщо треба, план дешевших замін. Нічого не змінює. */
 async function budgetPlan(page, items, { budget_uah, include_cart = false, mode = "add", max_searches = 6 }) {
-  const priced = await priceItems(page, items);
+  const priced = await priceItems(page, mergeDuplicates(items));
+  const delivery = deliveryOf(await cartApi(page).catch(() => null));
+  const unknown = priceUnknown(priced);
   let cartTotal = 0;
   let cartNote;
   if (include_cart) {
@@ -1531,20 +1819,23 @@ async function budgetPlan(page, items, { budget_uah, include_cart = false, mode 
     if (mode === "set") cartNote = "Позиції зі списку, що вже лежать у кошику, пораховано за новою кількістю.";
   }
   const listTotal = money(priced.reduce((s, i) => s + (i.line_total_uah || 0), 0));
-  const total = money(listTotal + cartTotal);
+  const total = money(listTotal + cartTotal + (delivery || 0));
   const res = {
     budget_uah,
     list_total_uah: listTotal,
     ...(include_cart ? { cart_total_uah: cartTotal } : {}),
+    delivery_uah: delivery,
     estimated_total_uah: total,
-    within_budget: total <= budget_uah,
+    // Поки ціна частини товарів невідома, стверджувати, що вклалися, не можна
+    within_budget: total > budget_uah ? false : unknown.length ? null : true,
     over_by_uah: money(Math.max(0, total - budget_uah)),
     left_uah: money(Math.max(0, budget_uah - total)),
     note: cartNote,
     items: priced,
-    unavailable: priced.filter((i) => !i.in_stock).map((i) => i.title || i.url),
+    unavailable: priced.filter((i) => i.in_stock === false).map((i) => i.title || i.url),
+      price_unknown: priceUnknown(priced),
   };
-  if (res.within_budget) return res;
+  if (total <= budget_uah) return res;
 
   // Жадібно: починаємо з найдорожчих позицій, шукаємо дешевший аналог того ж типу
   let over = total - budget_uah;
@@ -1565,6 +1856,14 @@ async function budgetPlan(page, items, { budget_uah, include_cart = false, mode 
     let pool = subs;
     if (found.type_words.length) pool = pool.filter((s) => s.type_match > 0);
     if (pool.some((s) => s.same_fat)) pool = pool.filter((s) => s.same_fat);
+    // Менша пачка — не економія: фасування має бути близьким (кг і л для молочки порівнюємо напряму)
+    const size = parseSize(it.title);
+    if (size && it.sold_by !== "weight") {
+      pool = pool.filter((s) => {
+        const other = parseSize(s.title);
+        return other && other.amount / size.amount >= 0.75 && other.amount / size.amount <= 1.5;
+      });
+    }
     const best = pool.filter((s) => s.price_uah < it.price_uah && s.cheaper_per_unit !== false)[0];
     if (!best) continue;
     const saving = money((it.price_uah - best.price_uah) * it.quantity);
@@ -1682,7 +1981,8 @@ async function showLists({ name, check_prices = false }) {
       updated_at: l.updated_at,
       items_count: priced.length,
       estimated_total_uah: money(priced.reduce((s, i) => s + (i.line_total_uah || 0), 0)),
-      unavailable: priced.filter((i) => !i.in_stock).map((i) => i.title || i.url),
+      unavailable: priced.filter((i) => i.in_stock === false).map((i) => i.title || i.url),
+      price_unknown: priceUnknown(priced),
       items: priced,
     };
   } finally {
@@ -1727,7 +2027,7 @@ async function promoPicks({ wishes = [], list_name, min_discount = 0, pages = 3,
       const similar = pool.filter(
         (p) =>
           !samePath(p.url, li.url) &&
-          (cat ? String(p.category || "").toLowerCase() === cat : kw0 ? p.title.toLowerCase().includes(stem(kw0)) : false)
+          (cat ? String(p.category || "").toLowerCase() === cat : kw0 ? normText(p.title).includes(stem(kw0)) : false)
       );
       return {
         list_item: li.title || li.url,
@@ -1742,8 +2042,8 @@ async function promoPicks({ wishes = [], list_name, min_discount = 0, pages = 3,
       const stems = keywords(w).map(stem);
       const fat = fatOf(w);
       const matches = pool.filter((p) => {
-        const hay = `${p.title} ${p.category || ""}`.toLowerCase();
-        return (stems.length ? stems.every((s) => hay.includes(s)) : hay.includes(w.toLowerCase())) && (fat == null || fatOf(p.title) === fat);
+        const hay = normText(`${p.title} ${p.category || ""}`);
+        return (stems.length ? stems.every((s) => hay.includes(s)) : hay.includes(normText(w))) && (fat == null || fatOf(p.title) === fat);
       });
       return { wish: w, count: matches.length, matches: matches.slice(0, limit).map(strip) };
     });
@@ -1780,7 +2080,7 @@ server.tool(
         try {
           const info = await productCartInfo(page, assertAtbUrl(url));
           orig = { url, title: info.title, category: info.category, brand: info.brand, price_uah: info.price_uah, sold_by: info.sold_by };
-          orig.in_stock = !!info.data;
+          orig.in_stock = !!info.data && !info.out_of_stock;
         } finally {
           await page.close().catch(() => {});
         }
@@ -1799,7 +2099,7 @@ server.tool(
   "Рахує вартість списку товарів АТБ за актуальними цінами й перевіряє ліміт бюджету. Якщо сума більша — пропонує " +
     "дешевші заміни (suggestions) для найдорожчих позицій. Список — items або збережений list_name. Нічого не змінює." + FORMAT_HINT,
   {
-    budget_uah: z.number().positive().describe("Ліміт у гривнях"),
+    budget_uah: z.number().positive().describe("Ліміт у гривнях, разом із доставкою"),
     items: z.array(listItemSchema).max(40).optional().describe("Товари: url і quantity"),
     list_name: z.string().optional().describe("Або назва збереженого списку"),
     include_cart: z.boolean().default(false).describe("Додати до суми те, що вже лежить у кошику"),
@@ -1970,6 +2270,16 @@ const looksLikeBrowserProfile = (dir) =>
 /** Закриває браузер і видаляє профіль сервера (cookies, сесію АТБ). Збережені списки лишаються. */
 async function logout() {
   await closeContext();
+  await acquireProfile(); // інша копія сервера теж має закрити браузер
+  try {
+    return removeProfile();
+  } finally {
+    releaseProfile();
+  }
+}
+
+function removeProfile() {
+  fs.rmSync(STATE_FILE, { force: true });
   const removed = [];
   // Видаляємо лише профіль, яким користується саме цей сервер
   for (const dir of [PROFILE_DIR]) {
@@ -2020,7 +2330,12 @@ server.tool(
   }
 );
 
+let stopping = false;
 async function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  // Якщо браузер не закривається, однаково виходимо
+  setTimeout(() => process.exit(0), 5000).unref();
   await closeContext();
   process.exit(0);
 }
@@ -2058,6 +2373,9 @@ if (LOGIN_CLI) {
   }
   await shutdown();
 } else {
+  // Клієнт закрив з'єднання — закриваємо й браузер, інакше його профіль лишиться зайнятим
+  process.stdin.on("end", shutdown);
+  process.stdin.on("close", shutdown);
   await server.connect(new StdioServerTransport());
   log(`v${VERSION} запущено (headless=${HEADLESS}, browser=${BROWSER}, data=${DATA_DIR})`);
 }
