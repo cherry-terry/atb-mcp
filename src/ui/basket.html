@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="uk"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>АТБ — кошик</title>
+<style>
+:root{--bg:var(--color-background-primary,light-dark(#fff,#1f1e1d));--bg2:var(--color-background-secondary,light-dark(#f3f1ea,#2b2a27));--ink:var(--color-text-primary,light-dark(#1f1e1d,#f5f4ef));--mut:var(--color-text-secondary,light-dark(#6b6a65,#a3a29c));--line:var(--color-border-primary,light-dark(#e3e0d6,#3a3936));--ok:var(--color-text-success,light-dark(#2f8a45,#7cc48a));--warn:var(--color-text-danger,light-dark(#c2410c,#e8806b));--font:var(--font-sans,system-ui,-apple-system,"Segoe UI",sans-serif);color-scheme:light dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;background:transparent}
+body{color:var(--ink);font:15px/1.4 var(--font)}
+#root{padding:2px}
+.box{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--bg)}
+.hd,.cat,.row{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:10px 16px;border-top:1px solid var(--line)}
+.hd{border-top:0;color:var(--mut);font-size:12px;letter-spacing:.04em;text-transform:uppercase;background:var(--bg2)}
+.cat{font-weight:700;background:var(--bg2)}
+.n{flex:1}.n small{color:var(--mut);font-size:13px;margin-left:4px}
+.n a{color:inherit;text-decoration:none;cursor:pointer}.n a:hover{text-decoration:underline}
+.off{opacity:.55}.off .p{text-decoration:line-through}
+.p{white-space:nowrap;font-variant-numeric:tabular-nums}
+.b{display:inline-block;font-size:11px;font-weight:700;padding:1px 6px;border-radius:5px;margin-left:6px;vertical-align:2px}
+.sl{background:#5a4a12;color:#f3cf5a}.dl{background:#352d5c;color:#b9a8ff}
+.leg,.note{color:var(--mut);font-size:13px;margin:9px 2px}
+.bud{border:1px solid var(--line);border-radius:14px;padding:14px 16px;margin-top:10px;background:var(--bg)}
+.bt{display:flex;justify-content:space-between;gap:10px;font-weight:700}
+.bar{height:9px;border-radius:9px;background:var(--bg2);margin:12px 0 10px;overflow:hidden}
+.bar i{display:block;height:100%;border-radius:9px;background:var(--ok)}
+.over .bar i{background:var(--warn)}
+.msg{color:var(--mut);font-size:14px}.msg b{color:var(--ok)}.over .msg b{color:var(--warn)}
+.tot{font-weight:700;font-size:16px}
+button{margin-top:10px;width:100%;min-height:44px;border:0;border-radius:12px;background:var(--ink);color:var(--bg);font:600 15px var(--font);cursor:pointer}
+h3{margin:2px 2px 10px;font-size:16px}
+</style></head><body><div id="root"><div class="note">Готую картку…</div></div>
+<script>
+{
+  const root = document.getElementById("root");
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  const uah = (n) => Number(n || 0).toLocaleString("uk-UA", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  let seq = 0;
+  const waiting = {};
+  const request = (method, params) => {
+    const id = ++seq;
+    parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+    return new Promise((ok) => (waiting[id] = ok));
+  };
+  const notify = (method, params) => parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
+  const height = () => Math.ceil(root.getBoundingClientRect().height) + 4;
+  const resize = () => notify("ui/notifications/size-changed", { width: document.documentElement.clientWidth, height: height() });
+
+  function applyContext(ctx) {
+    if (!ctx) return;
+    const vars = ctx.styles?.variables || {};
+    for (const k in vars) if (vars[k]) document.documentElement.style.setProperty(k, vars[k]);
+    if (ctx.theme) document.documentElement.style.colorScheme = ctx.theme;
+  }
+
+  const badge = (s) => (s === "low" ? '<span class="b sl">СЛ</span>' : s === "deluxe" ? '<span class="b dl">DL</span>' : "");
+  const link = (url, text) => (url ? `<a data-url="${esc(url)}">${esc(text)}</a>` : esc(text));
+
+  function drawList(d) {
+    const rows = (d.categories || []).map((c) =>
+      `<div class="cat">${esc(c.title)}</div>` +
+      (c.items || []).map((i) =>
+        `<div class="row${i.unavailable ? " off" : ""}"><span class="n">${i.substitute ? "🔁 " : ""}${link(i.url, i.name)}${i.weight ? " ⚖️" : ""}<small>${esc(i.qty)}</small>${badge(i.segment)}${i.unavailable ? " ❌" : ""}</span>` +
+        `<span class="p">${i.promo ? "🔥 " : ""}${uah(i.line_total)}</span></div>`).join("")).join("");
+    const legend = [d.has_promo && "🔥 акція", d.has_low && '<span class="b sl" style="margin:0">СЛ</span> «Своя Лінія»', d.has_deluxe && '<span class="b dl" style="margin:0">DL</span> De Luxe']
+      .filter(Boolean).join(" · ");
+    let html = `<div class="box"><div class="hd"><span>Товар</span><span>Ціна, грн</span></div>${rows}</div>`;
+    if (legend) html += `<div class="leg">${legend}</div>`;
+    if (d.not_buying?.length) html += `<div class="note">🏠 Не беру (є вдома): ${esc(d.not_buying.join(", "))}</div>`;
+    for (const n of d.notes || []) html += `<div class="note">${esc(n)}</div>`;
+    if (d.budget) {
+      html += `<div class="bud${d.over ? " over" : ""}"><div class="bt"><span>💰 Бюджет</span><span>${uah(d.grand_total)} / ${uah(d.budget)} грн</span></div>
+        <div class="bar"><i style="width:${Math.min(100, d.pct)}%"></i></div>
+        <div class="msg">${d.over ? `⚠️ Перевищуємо на <b>${uah(-d.left)} грн</b>` : `✅ Вкладаємось, лишається <b>${uah(d.left)} грн</b>`}${d.delivery ? " з доставкою" : ""}</div></div>`;
+    } else {
+      html += `<div class="bud"><div class="bt"><span>🧾 ${d.count} позицій</span><span>${uah(d.grand_total)} грн</span></div>${d.delivery ? `<div class="msg">з доставкою ${uah(d.delivery)} грн</div>` : ""}</div>`;
+    }
+    return html;
+  }
+
+  function drawCart(d) {
+    const line = (a, b, cls = "") => `<div class="row ${cls}"><span>${a}</span><span class="p">${b}</span></div>`;
+    let html = `<h3>🛒 У кошику</h3><div class="box">` +
+      line("📦 Позицій", esc(d.count)) +
+      line("🧺 Товари", uah(d.items_total) + " грн") +
+      (d.saved ? line("🔥 Економія на акціях", uah(d.saved) + " грн") : "") +
+      (d.delivery != null ? line("🚚 Доставка", uah(d.delivery) + " грн") : "") +
+      line("💳 Разом", uah(d.total) + " грн", "tot") + `</div>`;
+    for (const f of d.failed || []) html += `<div class="note">⚠️ ${esc(f)}</div>`;
+    if (d.min_order_note) html += `<div class="note">${esc(d.min_order_note)}</div>`;
+    html += `<button data-url="${esc(d.cart_url)}">🛒 Перейти до кошика й оформлення</button><div class="note">Час доставки й оплату обираєш на сайті.</div>`;
+    return html;
+  }
+
+  function draw(result) {
+    const d = result?.structuredContent;
+    if (!d) root.innerHTML = `<div class="note">${esc(result?.content?.[0]?.text?.slice(0, 300) || "Немає даних для картки.")}</div>`;
+    else if (d.mode === "cart") root.innerHTML = drawCart(d);
+    else if (d.mode === "list") root.innerHTML = drawList(d);
+    else root.innerHTML = `<div class="note">${esc(d.message || "")}</div>`;
+    resize();
+  }
+
+  root.addEventListener("click", (e) => {
+    const el = e.target.closest("[data-url]");
+    if (!el) return;
+    const url = el.getAttribute("data-url");
+    if (/^https:\/\/(www\.)?atbmarket\.com\//.test(url)) request("ui/open-link", { url });
+  });
+
+  addEventListener("message", (e) => {
+    if (e.source !== parent) return;
+    const m = e.data || {};
+    if (m.id != null && waiting[m.id]) { waiting[m.id](m.result); delete waiting[m.id]; return; }
+    if (m.method === "ui/notifications/tool-result") draw(m.params);
+    else if (m.method === "ui/notifications/host-context-changed") applyContext(m.params);
+  });
+
+  new ResizeObserver(resize).observe(root);
+  request("ui/initialize", {
+    appInfo: { name: "atb-basket", version: "0.4.2" },
+    appCapabilities: { availableDisplayModes: ["inline"] },
+    protocolVersion: "2026-01-26",
+  }).then((res) => { applyContext(res?.hostContext); notify("ui/notifications/initialized", {}); });
+}
+</script></body></html>

@@ -34,12 +34,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-const VERSION = "0.4.1";
+const VERSION = "0.4.2";
 
 /** Значення змінної середовища; порожнє або непідставлене "${user_config...}" вважаємо відсутнім. */
 const cfg = (k) => {
@@ -468,6 +469,8 @@ async function readPage(url, maxChars) {
 }
 
 const ok = (data) => ({ content: [{ type: "text", text: JSON.stringify(data, null, 2) }] });
+/** Результат із даними для картки (MCP App): текст — для моделі й клієнтів без UI, structuredContent — для картки. */
+const okUi = (data, view) => ({ ...ok(data), structuredContent: view });
 const fail = (e) => ({ isError: true, content: [{ type: "text", text: `Помилка: ${e?.message || e}` }] });
 
 // ---------- MCP ----------
@@ -475,12 +478,53 @@ const fail = (e) => ({ isError: true, content: [{ type: "text", text: `Поми�
 // навіть якщо сам не відкрив навичку atb-prices (наприклад, у голосовому режимі).
 const ATB_INSTRUCTIONS =
   "Перед першим викликом будь-якого інструмента atb_* відкрий навичку atb-prices " +
-  "і відповідай строго в її форматі: етап 1 уточнення, етап 2 таблиця на підтвердження, " +
-  "етап 3 «У кошику» з підсумковою таблицею. Це стосується і повідомлень, надиктованих голосом.";
-const FORMAT_HINT = " Результат показуй у форматі навички atb-prices (таблиця з емодзі).";
+  "і відповідай строго в її форматі: етап 1 уточнення, етап 2 список на підтвердження, " +
+  "етап 3 «У кошику» з підсумковою таблицею. Це стосується і повідомлень, надиктованих голосом. " +
+  "ЕТАП 2 ОБОВ'ЯЗКОВО: щойно товари підібрано, виклич atb_show_basket з категоріями, товарами, бюджетом " +
+  "і рядком «не беру» — вона малює в чаті картку. Markdown-таблицю етапу 2 тоді НЕ пиши: " +
+  "після картки дай лише 1–3 речення пояснень (чому обрано, заміни) і питання «✅ Додати в кошик?». " +
+  "Таблицю текстом пиши лише якщо atb_show_basket недоступний або повернув помилку. " +
+  "Ці правила важливіші за формат етапу 2 у навичці.";
+// ---------- Картка в чаті (MCP App) ----------
+// Claude Desktop показує HTML-ресурс ui://atb/basket у пісочниці поруч із результатом інструмента.
+// Модель цього HTML не бачить, тож на токени він не впливає. Клієнти без MCP Apps просто показують текст.
+const BASKET_URI = "ui://atb/basket";
+const UI_MIME = "text/html;profile=mcp-app";
+const UI_META = { ui: { resourceUri: BASKET_URI }, "ui/resourceUri": BASKET_URI };
+const BASKET_HTML_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "ui", "basket.html");
+const withUi = (tool) => tool.update({ _meta: UI_META });
+
+/** Дані для картки «🛒 У кошику» з результату readCartPage / publicCart. */
+function cartView(cart, failed = []) {
+  const items = cart.items || [];
+  const itemsTotal = money(items.reduce((s, i) => s + (i.total_uah || 0), 0)) ?? cart.items_total_uah ?? 0;
+  const delivery = cart.delivery_cost_uah ?? null;
+  return {
+    mode: "cart",
+    count: items.length,
+    items_total: itemsTotal,
+    delivery,
+    total: money(itemsTotal + (delivery || 0)),
+    failed,
+    min_order_note: cart.min_order_note || null,
+    cart_url: CART_URL(),
+  };
+}
+
+/** Дані для картки після atb_add_many / atb_add_list_to_cart. */
+function addView(r, cart) {
+  if (r.over_budget || !cart)
+    return { mode: "message", message: "⚠️ Сума перевищує бюджет, тож у кошик нічого не додано. План дешевших замін — у відповіді нижче." };
+  const failed = (r.results || []).filter((x) => !x.ok).map((x) => `${x.product || x.url}: ${x.error}`);
+  return cartView(cart, failed);
+}
+
+const FORMAT_HINT = " Результат показуй у форматі навички atb-prices; список на підтвердження (етап 2) показуй викликом atb_show_basket, а не markdown-таблицею.";
 const CART_DISPLAY =
-  "Покажи як етап 3 навички atb-prices: таблиця «У кошику» + підсумок, а під нею посилання cart_url " +
-  "як «🛒 Перейти до кошика й оформлення», щоб користувач одразу обрав доставку й оплатив.";
+  "Етап 3: користувач уже бачить картку «🛒 У кошику» (позиції, товари, доставка, разом, кнопка переходу до кошика). " +
+  "НЕ повторюй цю таблицю текстом. Напиши лише 1–3 речення: чи вклались у бюджет, економія на акціях, рядки ⚠️ для того, " +
+  "що не додалося, і застереження (вагові товари). Якщо картки немає (клієнт без MCP Apps) — тоді таблиця етапу 3 " +
+  "і посилання cart_url як «🛒 Перейти до кошика й оформлення».";
 
 // Інструменти, які лише читають дані (нічого не змінюють ні на сайті, ні на диску).
 // Claude Desktop групує їх як read-only, і користувач може дозволити їх «завжди» одним кліком.
@@ -491,7 +535,8 @@ const server = new McpServer({ name: "atb-market", version: VERSION }, { instruc
 server.tool(
   "atb_search_products",
   "Шукає товари на сайті АТБ (atbmarket.com) і повертає назви, ціни в гривнях, стару ціну (якщо акція), посилання. " +
-    "Ціни можуть залежати від обраного на сайті магазину/міста.",
+    "Ціни можуть залежати від обраного на сайті магазину/міста. " +
+    "Коли товари для списку покупок підібрано, покажи їх викликом atb_show_basket (не markdown-таблицею).",
   {
     query: z.string().min(2).describe("Що шукати, напр. 'молоко 2.5%' або 'гречка'"),
     limit: z.number().int().min(1).max(60).default(20).describe("Скільки товарів повернути"),
@@ -837,6 +882,8 @@ async function addItems(list, mode = "add", { budget_uah = null, substitutes = t
       results,
       cart_total_uah: cart.total_uah ?? cart.items_total_uah,
       cart_items_count: cart.items.length,
+      cart_delivery_uah: cart.delivery_cost_uah ?? null,
+      _cart: publicCart(cart),
     };
   } finally {
     await page.close().catch(() => {});
@@ -901,7 +948,7 @@ server.tool(
   }
 );
 
-server.tool(
+withUi(server.tool(
   "atb_add_many",
   "Додає в кошик АТБ одразу список товарів одним викликом (швидше, ніж по одному). Для кожного товару: " +
     "url і quantity (штуки або кг для вагових). Повертає результат по кожному товару й перевіряє все на сторінці кошика; " +
@@ -924,12 +971,13 @@ server.tool(
   },
   async ({ items, mode, budget_uah }) => {
     try {
-      return ok({ display: CART_DISPLAY, cart_url: CART_URL(), ...(await addItems(items, mode, { budget_uah })) });
+      const { _cart, ...r } = await addItems(items, mode, { budget_uah });
+      return okUi({ display: CART_DISPLAY, cart_url: CART_URL(), ...r }, addView(r, _cart));
     } catch (e) {
       return fail(e);
     }
   }
-);
+));
 
 server.tool(
   "atb_update_quantity",
@@ -966,7 +1014,7 @@ server.tool(
   }
 );
 
-server.tool(
+withUi(server.tool(
   "atb_get_cart",
   "Показує кошик АТБ зі сторінки /shop/cart: товари (назва, кількість, ціна, сума, посилання), " +
     "вартість товарів, вартість доставки, чи виконано вхід." + FORMAT_HINT,
@@ -974,10 +1022,86 @@ server.tool(
   READ_ONLY,
   async () => {
     try {
-      return ok({ display: CART_DISPLAY, cart_url: CART_URL(), ...(await readCart()) });
+      const cart = await readCart();
+      return okUi({ display: CART_DISPLAY, cart_url: CART_URL(), ...cart }, cartView(cart));
     } catch (e) {
       return fail(e);
     }
+  }
+));
+
+// ---------- Картка списку (етап 2) ----------
+server.registerResource(
+  "atb-basket",
+  BASKET_URI,
+  { title: "Картка кошика АТБ", description: "Картка зі списком покупок, бюджетом і підсумком кошика", mimeType: UI_MIME },
+  async () => ({ contents: [{ uri: BASKET_URI, mimeType: UI_MIME, text: fs.readFileSync(BASKET_HTML_PATH, "utf8") }] })
+);
+
+const basketItemSchema = z.object({
+  name: z.string().describe("Коротка назва для людини, напр. 'Свинина, ошийок'"),
+  url: z.string().optional().describe("Посилання на товар atbmarket.com"),
+  qty: z.string().optional().describe("Вага/кількість дрібним шрифтом, напр. '1,2 кг', '× 2', '10 шт'"),
+  price: z.number().nonnegative().describe("Сума рядка в грн (ціна × кількість)"),
+  promo: z.boolean().optional().describe("Акційний товар (🔥)"),
+  segment: z.enum(["low", "medium", "deluxe", "high"]).optional().describe("low — «Своя Лінія» та інші власні марки АТБ (СЛ), deluxe — De Luxe (DL)"),
+  weight: z.boolean().optional().describe("Ваговий товар (⚖️)"),
+  unavailable: z.boolean().optional().describe("Немає в наявності (❌, не входить у суму)"),
+  substitute: z.boolean().optional().describe("Це заміна відсутнього товару (🔁)"),
+});
+
+server.registerTool(
+  "atb_show_basket",
+  {
+    title: "Показати список покупок",
+    description:
+      "ЗАВЖДИ використовуй для етапу 2 замість markdown-таблиці. Показує користувачу картку етапу 2 навички atb-prices: список покупок за категоріями (з емодзі), позначки 🔥/СЛ/DL/⚖️, " +
+      "рядок «🏠 Не беру» і шкалу бюджету. Викликай після того, як підібрав товари, і ДО додавання в кошик. " +
+      "Сума, залишок і шкала рахуються сервером. Після виклику не переписуй таблицю текстом: одним реченням підсумуй " +
+      "і спитай «✅ Додати в кошик?». Нічого не змінює.",
+    inputSchema: {
+      categories: z
+        .array(z.object({ title: z.string().describe("Емодзі + назва, напр. \"🥩 М'ясо й риба\""), items: z.array(basketItemSchema).min(1).max(40) }))
+        .min(1)
+        .max(15),
+      budget_uah: z.number().positive().optional().describe("Бюджет користувача, якщо названо"),
+      delivery_uah: z.number().nonnegative().optional().describe("Вартість доставки, якщо відома (з atb_get_cart)"),
+      not_buying: z.array(z.string()).max(20).optional().describe("Що не беремо, бо є вдома (для рецептів)"),
+      notes: z.array(z.string()).max(6).optional().describe("Короткі примітки: заміни, відсутні товари"),
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    _meta: UI_META,
+  },
+  async ({ categories, budget_uah, delivery_uah, not_buying, notes }) => {
+    const all = categories.flatMap((c) => c.items);
+    const counted = all.filter((i) => !i.unavailable);
+    const itemsTotal = money(counted.reduce((s, i) => s + i.price, 0));
+    const delivery = delivery_uah ?? 0;
+    const grand = money(itemsTotal + delivery);
+    const left = budget_uah ? money(budget_uah - grand) : null;
+    const view = {
+      mode: "list",
+      categories: categories.map((c) => ({ title: c.title, items: c.items.map((i) => ({ ...i, line_total: i.price })) })),
+      count: counted.length,
+      items_total: itemsTotal,
+      delivery: delivery_uah ?? null,
+      grand_total: grand,
+      budget: budget_uah ?? null,
+      left,
+      over: left != null && left < 0,
+      pct: budget_uah ? Math.round((grand / budget_uah) * 1000) / 10 : null,
+      not_buying: not_buying || [],
+      notes: notes || [],
+      has_promo: all.some((i) => i.promo),
+      has_low: all.some((i) => i.segment === "low"),
+      has_deluxe: all.some((i) => i.segment === "deluxe"),
+    };
+    const summary =
+      `Картку показано користувачу: ${view.count} позицій на ${grand} грн` +
+      (delivery_uah != null ? ` (з доставкою ${delivery_uah} грн)` : "") +
+      (budget_uah ? (view.over ? `; перевищує бюджет ${budget_uah} грн на ${-left} грн` : `; у межах бюджету ${budget_uah} грн, лишається ${left} грн`) : "") +
+      ". Не переписуй таблицю текстом. Якщо бюджет перевищено, запропонуй дешевші заміни; інакше спитай «✅ Додати в кошик?».";
+    return { content: [{ type: "text", text: summary }], structuredContent: view };
   }
 );
 
@@ -1735,7 +1859,7 @@ server.tool(
   }
 );
 
-server.tool(
+withUi(server.tool(
   "atb_add_list_to_cart",
   "Додає збережений список у кошик АТБ («купи як минулого тижня»). Для відсутніх товарів повертає substitutes — " +
     "запропонуй їх користувачу. budget_uah — ліміт: якщо сума з кошиком більша, нічого не додається, повертається план замін. " +
@@ -1749,12 +1873,13 @@ server.tool(
     try {
       const l = getList(name);
       if (!l.items.length) return fail(`Список «${l.name}» порожній.`);
-      return ok({ display: CART_DISPLAY, cart_url: CART_URL(), list: l.name, ...(await addItems(l.items.map(({ url, quantity }) => ({ url, quantity })), mode, { budget_uah })) });
+      const { _cart, ...r } = await addItems(l.items.map(({ url, quantity }) => ({ url, quantity })), mode, { budget_uah });
+      return okUi({ display: CART_DISPLAY, cart_url: CART_URL(), list: l.name, ...r }, addView(r, _cart));
     } catch (e) {
       return fail(e);
     }
   }
-);
+));
 
 server.tool(
   "atb_delete_list",

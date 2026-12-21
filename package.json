@@ -1,6 +1,6 @@
 {
   "name": "atb-mcp",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Неофіційний MCP-сервер для пошуку товарів, цін і роботи з кошиком на atbmarket.com (Playwright + системний Edge/Chrome)",
   "type": "module",
   "license": "MIT",
